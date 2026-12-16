@@ -96,9 +96,12 @@ pub(crate) const OBJECT_STORE_COALESCE_PARALLEL: usize = 10;
 /// * Combine ranges less than `coalesce` bytes apart into a single call to `fetch`
 /// * Make multiple `fetch` requests in parallel (up to maximum of 10)
 ///
+/// If a combined `fetch` returns too few bytes to reach the start of one of `ranges`,
+/// that range is fetched again on its own, so that `fetch` can return its error for a
+/// range that starts after the end of the object.
 pub async fn coalesce_ranges<F, E, Fut>(
     ranges: &[Range<u64>],
-    fetch: F,
+    mut fetch: F,
     coalesce: u64,
 ) -> Result<Vec<Bytes>, E>
 where
@@ -109,24 +112,28 @@ where
     let fetch_ranges = merge_ranges(ranges, coalesce);
 
     let fetched: Vec<_> = futures_util::stream::iter(fetch_ranges.iter().cloned())
-        .map(fetch)
+        .map(&mut fetch)
         .buffered(OBJECT_STORE_COALESCE_PARALLEL)
         .try_collect()
         .await?;
 
-    Ok(ranges
-        .iter()
-        .map(|range| {
-            let idx = fetch_ranges.partition_point(|v| v.start <= range.start) - 1;
-            let fetch_range = &fetch_ranges[idx];
-            let fetch_bytes = &fetched[idx];
+    let mut ret = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let idx = fetch_ranges.partition_point(|v| v.start <= range.start) - 1;
+        let fetch_range = &fetch_ranges[idx];
+        let fetch_bytes = &fetched[idx];
 
-            let start = range.start - fetch_range.start;
-            let end = range.end - fetch_range.start;
-            let range = (start as usize)..(end as usize).min(fetch_bytes.len());
-            fetch_bytes.slice(range)
-        })
-        .collect())
+        let start = range.start - fetch_range.start;
+        let end = range.end - fetch_range.start;
+        if start > fetch_bytes.len() as u64 {
+            // The object ends before this range starts
+            ret.push(fetch(range.clone()).await?);
+            continue;
+        }
+        let range = (start as usize)..(end as usize).min(fetch_bytes.len());
+        ret.push(fetch_bytes.slice(range));
+    }
+    Ok(ret)
 }
 
 /// Returns a sorted list of ranges that cover `ranges`
@@ -421,7 +428,9 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::Error;
+    use crate::memory::InMemory;
+    use crate::path::Path;
+    use crate::{Error, ObjectStoreExt};
 
     use super::*;
     use rand::{RngExt, rng};
@@ -486,6 +495,36 @@ mod tests {
 
         let fetches = do_fetch(vec![0..1, 6..7, 8..9, 10..14, 9..10], 4).await;
         assert_eq!(fetches, vec![0..1, 6..14]);
+    }
+
+    #[tokio::test]
+    async fn test_coalesce_ranges_past_end() {
+        let store = InMemory::new();
+        let path = Path::from("data");
+        store.put(&path, vec![7; 50].into()).await.unwrap();
+        let fetch = |ranges: Vec<Range<u64>>| {
+            let (store, path) = (&store, &path);
+            async move {
+                coalesce_ranges(
+                    &ranges,
+                    |range| store.get_range(path, range),
+                    OBJECT_STORE_COALESCE_DEFAULT,
+                )
+                .await
+            }
+        };
+
+        // A range starting after the end of the object returns the same error
+        // whether or not it is combined with another range
+        let expected = fetch(vec![100..110; 1]).await.unwrap_err().to_string();
+        for ranges in [vec![0..10, 100..110], vec![100..110, 0..10]] {
+            let err = fetch(ranges).await.unwrap_err().to_string();
+            assert_eq!(err, expected);
+        }
+
+        // A range that only ends after the end of the object is truncated
+        let bytes = fetch(vec![0..10, 40..60]).await.unwrap();
+        assert_eq!(bytes, vec![vec![7; 10], vec![7; 10]]);
     }
 
     #[tokio::test]
